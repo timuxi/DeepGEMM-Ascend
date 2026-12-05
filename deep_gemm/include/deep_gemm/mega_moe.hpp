@@ -1340,12 +1340,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type, kWireFormat>()>(kReduceEmpty);
         asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         asc_sync_inter_wait(PIPE_MTE3, kCombinePushRetiredID);
-        if constexpr (not layout::is_combine_mxfp8(kWireFormat)) {
-            for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
-                copy_ub_to_gm(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.template get_ptr<uint32_t>(buffer, rank_idx),
-                                                     (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
-                              ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-        }
+        // Publish the final sentinel from AIV1 for every wire format: its UB slot lies
+        // outside the reduce buffer, unlike AIV0's push scratch area.
+        for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
+            copy_ub_to_gm(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.template get_ptr<uint32_t>(buffer, rank_idx),
+                                                 (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
+                          ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
     }
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kWireFormat>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         if (epi.phase != sched::BlockPhase::kDone)
@@ -1554,12 +1554,6 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_pipe(PIPE_ALL);
             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
             asc_sync_inter_wait(PIPE_MTE3, kCombinePushRetiredID);
-            for (uint32_t step_idx = core_idx; step_idx < kNumRanks; step_idx += kNumAICores)
-                copy_ub_to_gm(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.template get_ptr<uint32_t>(buffer, rank_idx),
-                                                     (rank_idx + step_idx) % kNumRanks, ub_push_offsets.ptr()),
-                              ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes,
-                              asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-            asc_sync_pipe(PIPE_MTE3);
         } else if constexpr (kLowLatency) {
             if constexpr (not kRMSNorm)
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type, kWireFormat>()>(kReduceEmpty);
