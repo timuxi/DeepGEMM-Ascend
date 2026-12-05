@@ -171,10 +171,18 @@ class MegaMoECase:
         buffer = self.buffer
         rank_idx = buffer.group.rank()
         self.x = make_npu_fp8((num_tokens, buffer.hidden), 22000 + seed_offset + rank_idx)
+        from mxfp4_reference import pack_mxfp4, unpack_mxfp4
+        a8, old_sf = self.x
+        exponent = old_sf.cpu().view(torch.uint8).int() - 127
+        logical = torch.ldexp(a8.float().cpu(), exponent.repeat_interleave(32, dim=1))
+        packed, sf = pack_mxfp4(logical)
+        carrier = unpack_mxfp4(packed, torch.full_like(sf, 0x7f7f)).to(torch.float8_e4m3fn)
+        self.x = carrier.npu(), sf.npu()
         self.topk_idx, self.topk_weights = make_topk(
             num_tokens, buffer.num_topk, buffer.num_experts, 23000 + seed_offset + rank_idx,
             routing=self.routing, routing_seed=seed_offset, num_ranks=buffer.group.size(), rank_idx=rank_idx)
-        buffer.x[:num_tokens].copy_(self.x[0])
+        self.packed_x = packed.npu()
+        buffer.x[:num_tokens].copy_(self.packed_x)
         buffer.x_sf[:num_tokens].copy_(self.x[1])
         buffer.topk_idx[:num_tokens].copy_(self.topk_idx)
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)

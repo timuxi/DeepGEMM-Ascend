@@ -162,6 +162,10 @@ from .locality_domain import (
 )
 
 # TileLang kernel implementations
-from .tilelang_ops import tf32_hc_prenorm_gemm
+try:
+    from .tilelang_ops import tf32_hc_prenorm_gemm
+except ImportError:
+    def tf32_hc_prenorm_gemm(*args, **kwargs):
+        raise RuntimeError('tilelang is required for tf32_hc_prenorm_gemm')
 
 _C.init(__version__, get_library_root_path())
