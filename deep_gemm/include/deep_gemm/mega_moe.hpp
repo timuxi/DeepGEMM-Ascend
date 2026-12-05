@@ -882,7 +882,7 @@ __simd_vf__ inline void vf_init_combine_replay_row(__ubuf__ uint32_t* row) {
 // AIV1: epilogue, dispatch, and combine
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, CombineWireFormat kWireFormat,
           typename rmsnorm_type, bool kTimer, uint32_t kSendOffset, bool kSendReplay,
-          bool kInterleaveRows, bool kGroupedQuant = kInterleaveRows>
+          bool kInterleaveRows, bool kGroupedQuant = kInterleaveRows, bool kBatchSend = false>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -929,6 +929,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(not kSendReplay or (kLowLatency and (kWireFormat == CombineWireFormat::BFloat16 or kInplacePush)));
     static_assert(not kInterleaveRows or (kLowLatency and kInplacePush and not kSendReplay and
                   kSendOffset == 0 and kNumAICores == 32));
+    static_assert(not kBatchSend or (kLowLatency and kMxFp8 and not kSendReplay and kSendOffset == 0));
     constexpr uint32_t kMxBytes = layout::combine_mxfp8_row_bytes(kConfig.hidden);
     constexpr uint32_t kPushScratch = (kMxFp8 and not kInplacePush) ? kMxBytes : 0;
     constexpr uint32_t kPushBF16Elements = kConfig.hidden + kPushScratch / sizeof(bfloat16_t);
@@ -1262,7 +1263,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     CombinePushState push{.m_idx_in_block = first_push_row};
 
     // Return routed Linear2 outputs through the same peer slot in each wire format.
-    const auto advance_combine_push = [&]() __aicore__ {
+    const auto advance_combine_push = [&](bool pull_finished) __aicore__ {
         if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == first_push_row and
                 not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
                                                     num_shared_m_blocks + push.pool_block_idx,
@@ -1289,7 +1290,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const auto src_metadata_base = kSendReplay ? replay_routes + block_start : kWorkspace.routed.src_metadata.get_ptr(buffer, block_start);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+        // After the last dispatch pull, issue up to two rows of this ready block before servicing the epilogue again.
+        const uint32_t rows_per_step = kLowLatency ? (kBatchSend and pull_finished ? 2u : 1u) : kNumCommRowsPerStep;
+        for (uint32_t step_idx = 0; step_idx < rows_per_step and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
             // Swap the two 16-core halves on alternate 32-row stripes. Each core
@@ -1411,7 +1414,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not pull_finished and (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
             advance_dispatch_pull();
         if (metadata_ready)
-            advance_combine_push();
+            advance_combine_push(pull_finished);
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, 2);
@@ -1451,7 +1454,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           CombineWireFormat kWireFormat = CombineWireFormat::BFloat16, bool kTimer = false, uint32_t kSendOffset = 0,
-          bool kSendReplay = false, bool kInterleaveRows = false, bool kGroupedQuant = kInterleaveRows>
+          bool kSendReplay = false, bool kInterleaveRows = false, bool kGroupedQuant = kInterleaveRows, bool kBatchSend = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -1547,7 +1550,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     } else {
         // AIV1: epilogue, communication, and early reduction
         aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, rmsnorm_type, kTimer,
-                           kSendOffset, kSendReplay, kInterleaveRows, kGroupedQuant>(
+                           kSendOffset, kSendReplay, kInterleaveRows, kGroupedQuant, kBatchSend>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer, replay_routes);
     }
     // Handoff read retirement without waiting for the final output stores.
