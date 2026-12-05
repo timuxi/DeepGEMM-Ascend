@@ -7,40 +7,66 @@
 
 namespace deep_gemm::mega_moe {
 
-// Expand FP4 to FP8 divided by 64, preserving element order; weight SFs compensate with +6
-template <uint32_t kNumElements>
-__simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
-    constexpr uint32_t kNumPackedBytesPerVector = sizeof(vector_int8_t) / 2;
-    constexpr uint32_t kNumVectors = 8;
-    static_assert(kNumElements / 2 % (kNumVectors * kNumPackedBytesPerVector) == 0);
-    const auto mask = asc_create_mask_b8(PAT_ALL);
-    vector_int8_t shift_right, shift_left, fp8_mask;
-    asc_duplicate_scalar(shift_right, static_cast<int8_t>(2));
-    asc_duplicate_scalar(reinterpret_cast<vector_uint16_t&>(shift_left), uint16_t{4});  // Alternating byte shifts: 4, 0
-    asc_duplicate_scalar(fp8_mask, static_cast<int8_t>(0x9c));  // Sign and shifted FP4 payload
-
-    auto src_ptr = reinterpret_cast<__ubuf__ int8_t*>(src);
-    auto dst_ptr = dst;
-
-    for (uint32_t packed_byte_idx = 0; packed_byte_idx < kNumElements / 2; packed_byte_idx += kNumVectors * kNumPackedBytesPerVector) {
-        #pragma unroll
-        for (uint32_t vector_idx = 0; vector_idx < kNumVectors; ++ vector_idx) {
-            vector_int8_t value;
-            asc_loadalign_upsample_postupdate(value, src_ptr, kNumPackedBytesPerVector);
-            asc_shiftleft(value, value, shift_left, mask);
-            asc_shiftright(value, value, shift_right, mask);
-            asc_and(value, value, fp8_mask, mask);
-            asc_storealign_postupdate(dst_ptr, reinterpret_cast<vector_uint8_t&>(value), sizeof(vector_uint8_t), mask);
-        }
+// The packed half starts midway through the destination row. Forward vector
+// traversal consumes the source before its bytes are overwritten.
+template <uint32_t H>
+__simd_vf__ inline void expand_activation_row(__ubuf__ uint8_t* row) {
+    constexpr uint32_t lanes = sizeof(vector_uint8_t);
+    static_assert(H % lanes == 0);
+    auto src = row + H / 2;
+    auto dst = row;
+    auto mask = asc_create_mask_b8(PAT_ALL);
+    vector_uint8_t shift, nibble_mask, sign_mask, zero, half;
+    asc_duplicate_scalar(reinterpret_cast<vector_uint16_t&>(shift), uint16_t{0x0400});
+    asc_duplicate_scalar(nibble_mask, uint8_t{7});
+    asc_duplicate_scalar(sign_mask, uint8_t{8});
+    asc_duplicate_scalar(zero, uint8_t{0});
+    asc_duplicate_scalar(half, uint8_t{0x30});
+    for (uint32_t h = 0; h < H; h += lanes) {
+        vector_uint8_t codes, mag, sign, value;
+        vector_bool is_zero, is_half;
+        asc_loadalign_upsample_postupdate(codes, src, lanes / 2);
+        asc_shiftright(reinterpret_cast<vector_int8_t&>(codes), reinterpret_cast<vector_int8_t&>(codes), reinterpret_cast<vector_int8_t&>(shift), mask);
+        asc_and(mag, codes, nibble_mask, mask);
+        asc_and(sign, codes, sign_mask, mask);
+        asc_shiftleft_scalar(sign, sign, 4, mask);
+        asc_shiftleft_scalar(value, mag, 2, mask);
+        asc_add_scalar(value, value, uint8_t{0x30}, mask);
+        asc_eq_scalar(is_zero, mag, uint8_t{0}, mask);
+        asc_eq_scalar(is_half, mag, uint8_t{1}, mask);
+        asc_select(value, zero, value, is_zero);
+        asc_select(value, half, value, is_half);
+        asc_or(value, value, sign, mask);
+        asc_storealign_postupdate(dst, value, lanes, mask);
     }
 }
 
-// Linear1 epilogue: SwiGLU and FP8 quantization
+// Round to E2M1 with ties to the even code. All levels fit the FP8 cube carrier exactly.
+__simd_callee__ __attribute__((always_inline)) inline void round_to_e2m1(vector_float& value, vector_bool active) {
+    vector_float magnitude, bias, rounded;
+    vector_uint32_t exponent, sign, mask;
+    asc_abs(magnitude, value, active);
+    asc_min_scalar(magnitude, magnitude, 6.0f, active);
+    asc_max_scalar(bias, magnitude, 1.0f, active);
+    asc_duplicate_scalar(mask, 0x7f800000u);
+    asc_and(exponent, reinterpret_cast<vector_uint32_t&>(bias), mask, active);
+    // At these biases FP32 spacing is 0.5, 1, or 2. Addition rounds
+    // exactly to the nearest even E2M1 level, including transition ties.
+    asc_add_scalar(reinterpret_cast<vector_uint32_t&>(bias), exponent, 22u << 23, active);
+    asc_add(rounded, magnitude, bias, active);
+    asc_sub(rounded, rounded, bias, active);
+    asc_duplicate_scalar(mask, 0x80000000u);
+    asc_and(sign, reinterpret_cast<vector_uint32_t&>(value), mask, active);
+    asc_or(reinterpret_cast<vector_uint32_t&>(value),
+           reinterpret_cast<vector_uint32_t&>(rounded), sign, active);
+}
+
+// Linear1 epilogue: SwiGLU and E2M1 quantization
 template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp) {
-    constexpr uint32_t kNumRowsPerIteration = 2;
+    constexpr uint32_t kNumRowsPerIteration = 1;
     constexpr uint32_t kNumPairsPerRow = (layout::BLOCK_N / 2) / MX_SF_DIVISOR;
     constexpr uint32_t kNumPairs = kNumRowsPerIteration * kNumPairsPerRow;
     static_assert(layout::BLOCK_N == 256);
@@ -81,7 +107,7 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
         vector_float route_weight[kNumRowsPerIteration];
         if constexpr (kApplyRouteWeight) {
             asc_loadalign_brc_postupdate(route_weight[0], route_weights, 1);
-            asc_loadalign_brc_postupdate(route_weight[1], route_weights, 1);
+
         }
 
         // Clamp gate above and up on both sides
@@ -115,23 +141,63 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_duplicate(bits[0], bits[0], pair_mask_b32);
             asc_duplicate(bits[1], bits[1], pair_mask_b32);
 
-            // Round max(amax, 1e-4) / 448 up to a power of two
             asc_select(bits[0], bits[0], bits[1], group_mask_b32);
-            asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);  // FP32 bits of 1e-4
-            asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
-            asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
-            asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
-                           reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);  // Subtract 8 from exponent
-            asc_min_scalar(bits[0], bits[0], 0x7f000000u, pair_mask_b32);
             vector_uint32_t inv_scale_bits;
-            asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
+            vector_bool finite;
+            if constexpr (kApplyRouteWeight) {
+                // DynamicMxQuantV3 scaleAlg=2 uses the rounded FP32 reciprocal product.
+                vector_bool zero_peak, normal;
+                vector_uint32_t ratio, rounded, zero, nan_recip;
+                asc_lt_scalar(finite, bits[0], 0x7f800000u, pair_mask_b32);
+                asc_eq_scalar(zero_peak, bits[0], 0u, pair_mask_b32);
+                asc_mul_scalar(reinterpret_cast<vector_float&>(ratio), reinterpret_cast<vector_float&>(bits[0]),
+                               1.0f / 7.25f, pair_mask_b32);
+                asc_ge_scalar(normal, ratio, 0x00800000u, pair_mask_b32);
+                asc_add_scalar(rounded, ratio, 0x007fffffu, pair_mask_b32);
+                asc_and(rounded, rounded, exponent_mask, pair_mask_b32);
+                asc_duplicate_scalar(zero, 0u);
+                asc_select(bits[0], rounded, zero, normal);
+                asc_select(bits[0], bits[0], exponent_mask, finite);
+                asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
+                asc_duplicate_scalar(nan_recip, 0x7f810000u);
+                asc_select(inv_scale_bits, inv_scale_bits, nan_recip, finite);
+                asc_select(inv_scale_bits, zero, inv_scale_bits, zero_peak);
+            } else {
+                asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);
+                asc_add_scalar(bits[0], bits[0], 0x003fffffu, pair_mask_b32);
+                asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
+                asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
+                               reinterpret_cast<vector_int32_t&>(bits[0]), -0x01000000, pair_mask_b32);
+                asc_min_scalar(bits[0], bits[0], 0x7f000000u, pair_mask_b32);
+                asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
+            }
             asc_mul(value[pair_idx], value[pair_idx], reinterpret_cast<vector_float&>(inv_scale_bits), pair_mask_b32);
 
-            // Store FP8 and UE8M0 scales
-            vector_fp8_e4m3fn_t value_fp8;
-            asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
-            asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
-                                        reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
+            round_to_e2m1(value[pair_idx], pair_mask_b32);
+            if constexpr (kApplyRouteWeight) {
+                vector_float mag;
+                vector_uint32_t code, sign, one, zero;
+                vector_bool half, is_zero;
+                asc_abs(mag, value[pair_idx], pair_mask_b32);
+                asc_eq_scalar(half, mag, 0.5f, pair_mask_b32);
+                asc_eq_scalar(is_zero, mag, 0.0f, pair_mask_b32);
+                asc_shiftright_scalar(code, reinterpret_cast<vector_uint32_t&>(mag), 22, pair_mask_b32);
+                asc_add_scalar(code, code, uint32_t(-252), pair_mask_b32);
+                asc_duplicate_scalar(one, 1u);
+                asc_duplicate_scalar(zero, 0u);
+                asc_select(code, one, code, half);
+                asc_select(code, zero, code, is_zero);
+                asc_shiftright_scalar(sign, reinterpret_cast<vector_uint32_t&>(value[pair_idx]), 31, pair_mask_b32);
+                asc_shiftleft_scalar(sign, sign, 3, pair_mask_b32);
+                asc_or(code, code, sign, pair_mask_b32);
+                asc_select(code, code, zero, finite);
+                asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr), code, pair_mask_b32);
+            } else {
+                vector_fp8_e4m3fn_t value_fp8;
+                asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+                asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
+                                            reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
+            }
             output_ptr += MX_SF_DIVISOR;
 
             // Pack both group scales into int16 entries indexed by SF pair and row
@@ -143,6 +209,19 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_storealign_1st(output_sf + sf_pair_idx * STORE_BLOCK_M,
                                reinterpret_cast<vector_int16_t&>(packed_sf_half), m_idx + m_offset);
         }
+    }
+}
+
+__simd_vf__ inline void pack_routed_rows(__ubuf__ uint8_t* data, uint32_t rows) {
+    constexpr uint32_t cols = layout::BLOCK_N / 2;
+    static_assert(cols == 128);
+    const auto mask = asc_create_mask_b16(PAT_VL64);
+    for (uint32_t m = 0; m < rows; ++m) {
+        vector_uint16_t pairs, high;
+        asc_loadalign(pairs, reinterpret_cast<__ubuf__ uint16_t*>(data + m * cols));
+        asc_shiftright_scalar(high, pairs, 4, mask);
+        asc_or(pairs, pairs, high, mask);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ uint16_t*>(data + m * (cols / 2)), pairs, mask);
     }
 }
 

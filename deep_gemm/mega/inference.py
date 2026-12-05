@@ -86,9 +86,9 @@ class SymmBuffer:
 
 
 def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
-    # FP4 uses 16 packed bytes per K32 group; FP8 uses 32
+    # Native Cube NZ uses 32-byte fragments for both formats.
     shape = t.shape
-    num_packed_cols = 16 if t.dtype == torch.int8 else 32
+    num_packed_cols = 32  # One NZ fragment holds K64 in FP4, K32 in FP8.
     blocks = t.view(torch.uint8).reshape(
         *shape[:-2], shape[-2], shape[-1] // num_packed_cols, num_packed_cols)
     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
@@ -117,19 +117,6 @@ def _reshape_weights(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(*batch, n // BLOCK_N, BLOCK_N, k)
 
 
-def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
-    # Internal dequant emits FP4 values divided by 64, so compensate once in the weight layout
-    exponent_bias = 6
-    max_finite_exponent = 254
-    exponent = sf.view(torch.uint8)
-    valid = (exponent <= max_finite_exponent - exponent_bias) | (exponent == 255)
-    if not valid.all().item():
-        raise ValueError('FP4 weight scale exponent must be 0..248 or 255')
-    # Exponent 0 represents 2^-127; only 255 is a special value
-    exponent = torch.where(exponent == 255, exponent, exponent + exponent_bias)
-    return exponent.contiguous().view(torch.int16)
-
-
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
@@ -153,9 +140,7 @@ def transform_weights_for_mega_moe(
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
     l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
-    if l1_w.dtype == torch.int8:
-        l1_sf = _scale_fp4_weight_sf(l1_sf)
-        l2_sf = _scale_fp4_weight_sf(l2_sf)
+    # Native MXFP4 operands use the original E8M0 weight scales.
     return (l1_w, l1_sf), (l2_w, l2_sf)
 
 
