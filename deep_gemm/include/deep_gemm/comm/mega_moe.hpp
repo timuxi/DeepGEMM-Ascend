@@ -53,9 +53,9 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, layout::ProgressSt
     }, [&]() __aicore__ { print_local_timeout(); });
 }
 
-// Local metadata: count routes per expert, compact route indices, build destination block metadata.
+// Convert expert counts to compact row offsets, then assign each valid route a unique row.
 template <const auto& kWorkspace>
-__simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
+__simt_vf__ __aicore__ __launch_bounds__(layout::kNumMetadataThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens) {
     constexpr auto& kConfig = kWorkspace.config;
     const uint32_t thread_idx = threadIdx.x;
@@ -63,36 +63,55 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens) {
     static_assert(sizeof(ub_counts) <= UBSizeBytes, "Metadata UB overflow");
 
     const auto topk_idx = kWorkspace.input.topk_idx.get_ptr(buffer);
-    const auto expert_token_topk_idx = kWorkspace.expert_token_topk_idx.get_ptr(buffer);
-    const auto token_dst_metadata = kWorkspace.token_dst_metadata.get_ptr(buffer);
     const uint32_t num_routes = num_tokens * kConfig.num_topk;
 
-    for (uint32_t e = thread_idx; e < kConfig.num_experts; e += layout::kNumDispatchThreads)
+    for (uint32_t e = thread_idx; e < kConfig.num_experts; e += layout::kNumMetadataThreads)
         ub_counts[e] = 0;
-    for (uint32_t i = thread_idx; i < num_routes; i += layout::kNumDispatchThreads)
-        token_dst_metadata[i] = ~uint32_t{0};
     asc_syncthreads();
 
-    for (uint32_t i = thread_idx; i < num_routes; i += layout::kNumDispatchThreads) {
+    for (uint32_t i = thread_idx; i < num_routes; i += layout::kNumMetadataThreads) {
         const int64_t expert = topk_idx[i];
         if (expert < 0 or expert >= static_cast<int64_t>(kConfig.num_experts))
             continue;
         const uint32_t e = static_cast<uint32_t>(expert);
-        const uint32_t slot = asc_atomic_add(ub_counts + e, 1u);
-        expert_token_topk_idx[kConfig.get_src_metadata_idx(e, slot)] = i;
+        asc_atomic_add(ub_counts + e, 1u);
     }
     asc_syncthreads();
 
     if (thread_idx == 0) {
-        uint32_t total_m_blocks = 0;
+        uint32_t total_m_blocks = 0, row_start = 0;
         for (uint32_t e = 0; e < kConfig.num_experts; ++ e) {
             const uint32_t count = ub_counts[e];
             auto count_ptr = kWorkspace.expert_token_count.get_ptr(buffer, e);
             count_ptr[0] = count;
+            kWorkspace.expert_row_start.get_ptr(buffer)[e] = row_start;
+            ub_counts[e] = row_start;
+            row_start += count;
             total_m_blocks += simt::ceil_div(count, layout::BLOCK_M);
         }
         auto total_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
         total_ptr[0] = total_m_blocks;
+    }
+    asc_syncthreads();
+
+    const auto route_row = kWorkspace.route_row.get_ptr(buffer);
+    const auto input_sf = kWorkspace.input.acts.sf.get_ptr(buffer);
+    const auto row_sf = kWorkspace.routed.input_sf.get_ptr(buffer);
+    for (uint32_t i = thread_idx; i < num_routes; i += layout::kNumMetadataThreads) {
+        const int64_t expert = topk_idx[i];
+        if (expert < 0 or expert >= static_cast<int64_t>(kConfig.num_experts)) {
+            route_row[i] = ~uint32_t{0};
+            continue;
+        }
+        const uint32_t row = asc_atomic_add(ub_counts + static_cast<uint32_t>(expert), 1u);
+        const uint32_t token = i / kConfig.num_topk;
+        route_row[i] = row;
+        kWorkspace.row_token.get_ptr(buffer)[row] = token;
+        kWorkspace.routed.topk_weights.get_ptr(buffer)[row] = kWorkspace.input.topk_weights.get_ptr(buffer)[i];
+        // MX scale loads transpose groups of 16 rows; keep only the scales contiguous.
+        for (uint32_t j = 0; j < kConfig.num_input_sf_pairs; ++ j)
+            row_sf[static_cast<uint64_t>(row) * kConfig.num_input_sf_pairs + j] =
+                input_sf[static_cast<uint64_t>(token) * kConfig.num_input_sf_pairs + j];
     }
     asc_threadfence();
 }

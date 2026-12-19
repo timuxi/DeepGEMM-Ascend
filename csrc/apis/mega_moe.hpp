@@ -78,6 +78,7 @@ static at::Tensor mega_moe_tp_compute(
     const at::Tensor& topk_weights,
     const std::tuple<at::Tensor, at::Tensor>& l1_weights_tuple,
     const std::tuple<at::Tensor, at::Tensor>& l2_weights_tuple,
+    int64_t intermediate_hidden,
     const std::optional<double>& activation_clamp_opt) {
     DJ_HOST_ASSERT(x.dim() == 2 and x.scalar_type() == at::kFloat8_e4m3fn and x.is_contiguous(),
                    "x must be contiguous FP8 E4M3 [T, H]");
@@ -85,7 +86,8 @@ static at::Tensor mega_moe_tp_compute(
     DJ_HOST_ASSERT(device.type() == c10::DeviceType::PrivateUse1, "x must be on an NPU device");
     const int64_t num_tokens = x.size(0);
     const int64_t hidden = x.size(1);
-    DJ_HOST_ASSERT(num_tokens > 0 and hidden > 0 and hidden % 32 == 0, "invalid x shape");
+    DJ_HOST_ASSERT(num_tokens > 0 and num_tokens <= 16 and hidden > 0 and hidden % 32 == 0,
+                   "x shape requires 0 < M <= 16 for resident L1A");
     DJ_HOST_ASSERT(topk_idx.device() == device and topk_idx.scalar_type() == at::kLong and topk_idx.is_contiguous() and
                        topk_idx.dim() == 2 and topk_idx.size(0) == num_tokens,
                    "topk_idx must be contiguous int64 [T, K] on the same NPU");
@@ -96,32 +98,28 @@ static at::Tensor mega_moe_tp_compute(
     DJ_HOST_ASSERT(num_topk > 0 and num_topk <= 32, "invalid topk");
 
     const auto& [l1_weight, l1_sf] = l1_weights_tuple;
-    const auto& [l2_weight, l2_sf] = l2_weights_tuple;
-    DJ_HOST_ASSERT(l1_weight.dim() == 4 and l2_weight.dim() == 4, "weights must be transformed 4D tensors");
+    (void)l2_weights_tuple;
+    DJ_HOST_ASSERT(l1_weight.dim() == 4, "weights must be transformed 4D tensors");
     const int64_t num_experts = l1_weight.size(0);
     const int64_t num_l1_n_blocks = l1_weight.size(1);
-    const int64_t num_l2_n_blocks = l2_weight.size(1);
-    const int64_t intermediate = l1_weight.size(2) * num_l1_n_blocks / 2;
+    const int64_t intermediate = intermediate_hidden;
+    const int64_t expected_l1_n_blocks =
+        (intermediate + layout::BLOCK_N / 2 - 1) / (layout::BLOCK_N / 2);
     DJ_HOST_ASSERT(num_experts > 0 and num_experts <= layout::kNumMaxExperts, "invalid expert count");
-    DJ_HOST_ASSERT(intermediate >= 512 and intermediate % layout::BLOCK_N == 0, "invalid intermediate_local");
+    DJ_HOST_ASSERT(intermediate > 0, "invalid intermediate_local");
     DJ_HOST_ASSERT(hidden % (layout::BLOCK_N * kNumLocalityDomains) == 0, "hidden must be divisible by 512");
-    DJ_HOST_ASSERT(l1_weight.size(2) == layout::BLOCK_N and l2_weight.size(2) == layout::BLOCK_N,
-                   "weights must use BLOCK_N transformed layout");
-    DJ_HOST_ASSERT(l2_weight.size(0) == num_experts and l2_weight.size(3) * 2 == intermediate and
-                       num_l2_n_blocks == hidden / layout::BLOCK_N and num_l1_n_blocks == intermediate / (layout::BLOCK_N / 2),
-                   "weight shapes do not match");
+    DJ_HOST_ASSERT(l1_weight.size(2) == layout::BLOCK_N, "weights must use BLOCK_N transformed layout");
+    DJ_HOST_ASSERT(num_l1_n_blocks == expected_l1_n_blocks, "l1 weight N blocks do not match intermediate_hidden");
 
     const auto l1 = CheckTransformedWeight(l1_weights_tuple, num_experts,
                                            static_cast<uint32_t>(num_l1_n_blocks),
                                            static_cast<uint32_t>(hidden), device, "l1_weights");
-    const auto l2 = CheckTransformedWeight(l2_weights_tuple, num_experts,
-                                           static_cast<uint32_t>(num_l2_n_blocks),
-                                           static_cast<uint32_t>(intermediate), device, "l2_weights");
+    const auto l2 = l1;
     (void)l1_sf;
-    (void)l2_sf;
 
     auto x_scale = NormalizeScale(x_sf, {num_tokens}, hidden, device, "x_sf");
 
+    DJ_HOST_ASSERT(num_tokens <= UINT32_MAX / num_topk, "TP route indices exceed uint32 range");
     auto ids_cpu = topk_idx.to(at::kCPU).contiguous();
     const auto* ids = ids_cpu.data_ptr<int64_t>();
     for (int64_t i = 0; i < num_tokens * num_topk; ++i)
@@ -171,7 +169,8 @@ static at::Tensor mega_moe_tp_compute(
 static void register_apis(py::module_& m) {
     m.def("_mega_moe_tp_compute", &mega_moe_tp_compute,
           py::arg("x"), py::arg("x_sf"), py::arg("topk_idx"), py::arg("topk_weights"),
-          py::arg("l1_weights"), py::arg("l2_weights"), py::arg("activation_clamp") = py::none());
+          py::arg("l1_weights"), py::arg("l2_weights"), py::arg("intermediate_hidden"),
+          py::arg("activation_clamp") = py::none());
 }
 
 }  // namespace deep_gemm::mega_moe

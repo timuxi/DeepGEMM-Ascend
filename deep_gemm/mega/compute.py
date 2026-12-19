@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     WeightPair = tuple[Tensor, Tensor]
 
-BLOCK_N = 256
+BLOCK_N = 64
 
 
 def _transform_weight_nz(t: Tensor) -> Tensor:
@@ -25,15 +25,24 @@ def _transform_weight_nz(t: Tensor) -> Tensor:
     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
 
 
+def _pad_rows(t: Tensor, rows: int) -> Tensor:
+    missing = rows - t.size(-2)
+    if missing <= 0:
+        return t.contiguous()
+    pad = torch.zeros(*t.shape[:-2], missing, t.shape[-1], dtype=t.dtype, device=t.device)
+    return torch.cat((t, pad), dim=-2)
+
+
 def _interleave_weights(t: Tensor) -> Tensor:
     dtype = t.dtype
     *batch, n, k = t.shape
     half = n // 2
     gran = BLOCK_N // 2
-    assert n % 2 == 0 and half % gran == 0
-    num_n_blocks = half // gran
-    gate = t[..., :half, :].reshape(*batch, num_n_blocks, gran, k)
-    up = t[..., half:, :].reshape(*batch, num_n_blocks, gran, k)
+    assert n % 2 == 0
+    num_n_blocks = (half + gran - 1) // gran
+    padded_half = num_n_blocks * gran
+    gate = _pad_rows(t[..., :half, :], padded_half).reshape(*batch, num_n_blocks, gran, k)
+    up = _pad_rows(t[..., half:, :], padded_half).reshape(*batch, num_n_blocks, gran, k)
     return torch.stack((gate, up), dim=-3).reshape(*batch, num_n_blocks, BLOCK_N, k).view(dtype)
 
 
@@ -78,15 +87,13 @@ def _normalize_pair(pair: WeightPair, name: str) -> WeightPair:
 
 def _transform_weights(l1_weights: WeightPair, l2_weights: WeightPair):
     l1_w, l1_sf = _normalize_pair(l1_weights, 'l1_weights')
-    l2_w, l2_sf = _normalize_pair(l2_weights, 'l2_weights')
+    intermediate_hidden = l1_w.shape[-2] // 2
     l1_w = _interleave_weights(l1_w)
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
-    l2_w = _reshape_weights(l2_w)
-    l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
-    l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
+    l1_w = _transform_weight_nz(l1_w)
     l1_sf = _scale_fp4_weight_sf(l1_sf)
-    l2_sf = _scale_fp4_weight_sf(l2_sf)
-    return (l1_w, l1_sf), (l2_w, l2_sf)
+    # Linear2 is disabled in the current kernel; keep its input opaque.
+    return (l1_w, l1_sf), l2_weights, intermediate_hidden
 
 
 def compute(
@@ -98,7 +105,8 @@ def compute(
     l2_weights: WeightPair,
     activation_clamp: float | None = None,
 ) -> Tensor:
-    transformed_l1, transformed_l2 = _transform_weights(l1_weights, l2_weights)
+    transformed_l1, transformed_l2, intermediate_hidden = _transform_weights(l1_weights, l2_weights)
     return _C._mega_moe_tp_compute(
-        x, x_sf, topk_idx, topk_weights, transformed_l1, transformed_l2, activation_clamp
+        x, x_sf, topk_idx, topk_weights, transformed_l1, transformed_l2,
+        intermediate_hidden, activation_clamp
     )

@@ -35,6 +35,8 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf_
     }
 }
 
+// Disabled: Linear1 epilogue assumes BLOCK_N=256 and is not called.
+#if 0
 // Linear1 epilogue: SwiGLU with route weight and FP8 quantization
 template <uint32_t STORE_BLOCK_M>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
@@ -166,5 +168,7 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
         output_ptr += kNumChannelsPerVector / 2;
     }
 }
+
+#endif
 
 }  // namespace deep_gemm::mega_moe
