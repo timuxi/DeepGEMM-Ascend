@@ -3,10 +3,10 @@
 本目录是 `DeepGEMM-Ascend` 的 MegaMoE TP 改造版：移除了原 MegaMoE 的 EP dispatch/combine 通信路径与对称缓冲区，内部拆成 **纯计算** 和 **reduce-scatter** 两个模块，对外只暴露一个接口 `deep_gemm.mega_moe_tp`。
 
 Git 信息：
-- 上游基线：`deepseek-ai/DeepGEMM-Ascend` `main`（`fd5d22d`）
-- 当前分支：`feat/mega_moe_tp`
+- 上游基线：`deepseek-ai/DeepGEMM-Ascend` `main`（`fd5d22d`），remote `upstream`
+- 个人 fork：`https://github.com/timuxi/DeepGEMM-Ascend`，remote `origin`
+- 当前分支：`feat/mega_moe_tp`（已推送到 fork）
 - 本地 fork 路径：`/home/xcy/mega_moe_tp/DeepGEMM-Ascend`
-- 远程 `origin` 仍指向上游；推送到个人 fork 时替换为 fork 仓库地址即可。
 
 ## 目录结构
 
