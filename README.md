@@ -159,20 +159,29 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 | Decode | FP8 | 256 | 8192 | 32 | 128 | 150.9 | 565 | 2006 |
 | Decode | FP4 | 256 | 8192 | 32 | 128 | 124.2 | 708 | 1349 |
 
-### MegaMoE
+### MegaMoE (TP)
 
-Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
+MegaMoE 的 TP 版本对外只暴露一个接口 `deep_gemm.mega_moe_tp`，内部由两个模块组成：
 
-| #Experts | Hidden | Intermediate | Tokens | Latency (us) | Computation (TFLOPS) | Memory bandwidth (GB/s) | Communication bandwidth (GB/s) |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 96 | 5120 | 2304 | 64 | 138.7 | 228.5 | 1850.0 | 37.5 |
-| 96 | 5120 | 2304 | 256 | 225.5 | 562.5 | 1257.4 | 91.6 |
-| 96 | 7168 | 3072 | 64 | 222.2 | 266.4 | 2136.9 | 32.8 |
-| 96 | 7168 | 3072 | 256 | 359.2 | 659.2 | 1425.4 | 80.5 |
-| 384 | 5120 | 2304 | 4096 | 2567.7 | 790.3 | 567.5 | 128.8 |
-| 384 | 5120 | 2304 | 16384 | 9768.6 | 831.0 | 325.0 | 135.2 |
-| 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
-| 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
+- `deep_gemm/mega/compute.py`：本地纯计算模块，使用本 rank 的中间维权重切片完成 GMM1 + SwiGLU + GMM2 + top-k 加权累加，不产生任何跨卡通信；
+- `deep_gemm/mega/reduce_scatter.py`：归约分片模块，对 partial 输出沿 token 维做 TP 组内 `SUM` reduce-scatter。
+
+```python
+import deep_gemm
+
+y = deep_gemm.mega_moe_tp(
+    x,                 # FP8 E4M3 [T, H]
+    x_sf,              # E8M0 [T, H/32] uint8，或打包 int16 [T, H/64] / int32 [T, H/128]
+    topk_idx,          # int64 [T, K]，-1 表示忽略
+    topk_weights,      # FP32 [T, K]
+    l1_weights,        # 本地 TP 原始 ND (weight, scale) 对
+    l2_weights,        # 本地 TP 原始 ND (weight, scale) 对
+    tp_group,          # TP ProcessGroup
+    activation_clamp=None,
+)  # 返回 BF16 [T / TP, H]
+```
+
+EP 的 `SymmBuffer`、dispatch/combine、peer/URMA 通信以及 shared expert、RMSNorm、低时延等接口参数和实现已移除。
 
 ### HC Prenorm GEMM
 

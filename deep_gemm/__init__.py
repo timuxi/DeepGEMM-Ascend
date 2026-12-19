@@ -139,11 +139,7 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
         metadata._paged_sparse_mqa_state = (config, False)
     return logits
 
-from .mega import (
-    SymmBuffer,
-    transform_weights_for_mega_moe,
-    fp8_fp4_mega_moe,
-)
+from .mega import mega_moe_tp
 
 # Experimental kernels
 from ._C import experimental
@@ -161,7 +157,11 @@ from .locality_domain import (
     destroy_localizer,
 )
 
-# TileLang kernel implementations
-from .tilelang_ops import tf32_hc_prenorm_gemm
+# TileLang kernel implementations (optional: only needed by the hc_prenorm API)
+try:
+    from .tilelang_ops import tf32_hc_prenorm_gemm
+except ImportError:
+    def tf32_hc_prenorm_gemm(*args, **kwargs):
+        raise RuntimeError('tilelang is required for tf32_hc_prenorm_gemm')
 
 _C.init(__version__, get_library_root_path())

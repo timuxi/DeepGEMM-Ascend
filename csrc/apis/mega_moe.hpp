@@ -1,256 +1,220 @@
 #pragma once
 
+#include <array>
 #include <cmath>
-#include <functional>
-#include <limits>
-#include <memory>
 #include <optional>
-#include <string>
 #include <tuple>
 #include <vector>
 
-#include <c10/core/DeviceGuard.h>
-#include <pybind11/functional.h>
+#include <deep_jit/utils/exception.hpp>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/torch.h>
-
-#include <deep_gemm/layout/mega_moe.hpp>
-
-#include "../backends/hccl.hpp"
-#include "../jit/jit.hpp"
-#include "../jit_kernels/mega_moe.hpp"
 
 namespace deep_gemm::mega_moe {
 
 namespace py = pybind11;
 
-static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
-                                       uint32_t num_max_tokens_per_rank, uint32_t num_topk,
-                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts) {
-    DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
-    DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
-    DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
-    DJ_HOST_ASSERT(num_max_tokens_per_rank > 0);
-    DJ_HOST_ASSERT(num_topk > 0 and num_topk <= 32);
-    DJ_HOST_ASSERT(num_shared_experts <= 2);
-    DJ_HOST_ASSERT(hidden > 0 and hidden % (layout::BLOCK_N * kNumLocalityDomains) == 0);
-    DJ_HOST_ASSERT(intermediate_hidden >= 512 and
-                   intermediate_hidden % layout::BLOCK_N == 0);
-    DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
-                   layout::kCountArrivalBit);
-    return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden}};
+namespace {
+
+constexpr int64_t kMXBlock = 32;
+
+bool IsPackedFP4(at::ScalarType dtype) {
+    return dtype == at::kByte or dtype == at::kChar;
 }
 
-// The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
-struct SymmBuffer {
-    torch::Tensor buffer;
-    torch::Tensor buffer_offsets;
-    std::vector<int64_t> buffer_ptrs;
-
-    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
-        DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
-        auto allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
-        int32_t device_idx;
-        DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
-        const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
-        buffer_ptrs.assign(allocation->peer_ptrs.begin(), allocation->peer_ptrs.end());
-        buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
-        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [allocation, device, offsets = buffer_offsets](void*) {
-            // Wait for device work before the last owner returns the lease to the pool
-            const c10::DeviceGuard guard(device);
-            DJ_ACL_CHECK(aclrtSynchronizeDevice());
-        }, torch::TensorOptions().dtype(torch::kInt8).device(device));
+// Normalize E8M0 scales to one byte per 32-element K block.
+at::Tensor NormalizeScale(const at::Tensor& scale, at::IntArrayRef prefix, int64_t k,
+                          const at::Device& device, const char* name) {
+    DJ_HOST_ASSERT(scale.device() == device, "{} must be on the same NPU device as x", name);
+    DJ_HOST_ASSERT(scale.is_contiguous(), "{} must be contiguous", name);
+    DJ_HOST_ASSERT(k % kMXBlock == 0, "K must be divisible by 32");
+    DJ_HOST_ASSERT(scale.dim() == prefix.size() + 1, "{} rank mismatch", name);
+    for (int64_t i = 0; i < prefix.size(); ++i) {
+        DJ_HOST_ASSERT(scale.size(i) == prefix[i], "{} prefix shape mismatch", name);
     }
-
-    layout::Workspace get_workspace(layout::Config config) {
-        const layout::Workspace workspace{config, num_max_progress_blocks};
-        DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
-                       "The view requires more progress blocks than its base reserves");
-        DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
-        num_max_progress_blocks = workspace.num_max_progress_blocks;
-        return workspace;
+    const int64_t scale_k = k / kMXBlock;
+    auto shape = prefix.vec();
+    shape.push_back(scale_k);
+    if (scale.scalar_type() == at::kByte) {
+        DJ_HOST_ASSERT(scale.size(-1) == scale_k, "{} must have shape [..., K/32]", name);
+        return scale;
     }
+    if (scale.scalar_type() == at::kShort) {
+        DJ_HOST_ASSERT(k % 64 == 0 and scale.size(-1) == k / 64,
+                       "{} int16 scales must have shape [..., K/64]", name);
+        return scale.view(at::kByte).reshape(shape).contiguous();
+    }
+    if (scale.scalar_type() == at::kInt) {
+        DJ_HOST_ASSERT(k % 128 == 0 and scale.size(-1) == k / 128,
+                       "{} int32 scales must have shape [..., K/128]", name);
+        return scale.view(at::kByte).reshape(shape).contiguous();
+    }
+    DJ_HOST_ASSERT(false, "{} scales must be uint8, packed int16 or packed int32 E8M0 bytes", name);
+}
 
-private:
-    uint32_t num_max_progress_blocks = 0;
+struct WeightShape {
+    int64_t experts;
+    int64_t n;
+    int64_t k;
 };
 
-static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
-                                  torch::IntArrayRef shape, torch::ScalarType dtype) {
-    const auto num_bytes = c10::multiply_integers(shape) * c10::elementSize(dtype);
-    DJ_HOST_ASSERT(offset <= buffer.nbytes() and num_bytes <= buffer.nbytes() - offset);
-    return torch::from_blob(static_cast<uint8_t*>(buffer.data_ptr()) + offset, shape, buffer.options().dtype(dtype));
+WeightShape CheckWeight(const std::tuple<torch::Tensor, torch::Tensor>& weights,
+                        const at::Device& device, const char* name) {
+    const auto& [weight, scale] = weights;
+    DJ_HOST_ASSERT(weight.device() == device, "{} weight must be on the same NPU device as x", name);
+    DJ_HOST_ASSERT(weight.dim() == 3, "{} weight must be [E, N, K] or packed [E, N, K/2]", name);
+    DJ_HOST_ASSERT(weight.is_contiguous(), "{} weight must be contiguous", name);
+    const auto dtype = weight.scalar_type();
+    DJ_HOST_ASSERT(IsPackedFP4(dtype) or dtype == at::kFloat8_e4m3fn,
+                   "{} weight must be packed FP4 int8/uint8 or FP8 E4M3", name);
+    const int64_t k = weight.size(2) * (IsPackedFP4(dtype) ? 2 : 1);
+    return {weight.size(0), weight.size(1), k};
 }
 
-static auto get_symm_buffer_size_for_mega_moe(
-    uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
-    uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
-    const std::string& activation, uint32_t num_shared_experts = 0) {
-    DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
-    const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                         hidden, intermediate_hidden, num_shared_experts);
-    auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
-        const auto workspace = handle.get_workspace(config);
-        const auto& buffer = handle.buffer;
-        DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
-        const int64_t num_tokens = config.num_max_tokens_per_rank;
-        const int64_t hidden = config.hidden, intermediate_hidden = config.intermediate_hidden;
-        const int64_t num_ring_tokens = config.num_ring_rows;
-        const int64_t shared_intermediate_hidden = config.shared_intermediate_hidden;
-        auto x = slice_buffer(buffer, workspace.input.acts.data.offset, {num_tokens, hidden}, torch::kFloat8_e4m3fn);
-        auto x_sf = slice_buffer(buffer, workspace.input.acts.sf.offset, {num_tokens, config.num_input_sf_pairs}, torch::kInt16);
-        auto topk_idx = slice_buffer(buffer, workspace.input.topk_idx.offset, {num_tokens, config.num_topk}, torch::kInt64);
-        auto topk_weights = slice_buffer(buffer, workspace.input.topk_weights.offset, {num_tokens, config.num_topk}, torch::kFloat32);
+at::Tensor DequantWeight(const at::Tensor& weight, const at::Tensor& scale_bytes,
+                         at::ScalarType output_dtype) {
+    const int64_t n = weight.size(0);
+    const int64_t k = weight.size(1) * (IsPackedFP4(weight.scalar_type()) ? 2 : 1);
+    const int64_t num_blocks = k / kMXBlock;
 
-        auto shared_l1_acts_sf = config.num_shared_experts > 0 ? x_sf : torch::Tensor();
-        auto shared_l2_acts = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.data.offset,
-            {num_tokens, shared_intermediate_hidden}, torch::kFloat8_e4m3fn) : torch::Tensor();
-        // Linear2 SFs are physical storage: [M-block, K-pair, M] with fixed BLOCK_M
-        auto shared_l2_acts_sf = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.sf.offset,
-            {config.num_padded_shared_rows * (shared_intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16) : torch::Tensor();
-        auto l1_acts = slice_buffer(buffer, workspace.routed.l1_acts.data.offset, {num_ring_tokens, hidden}, torch::kFloat8_e4m3fn);
-        auto l1_acts_sf = slice_buffer(buffer, workspace.routed.l1_acts.sf.offset, {num_ring_tokens, config.num_input_sf_pairs}, torch::kInt16);
-        auto l2_acts = slice_buffer(buffer, workspace.routed.l2_acts.data.offset, {num_ring_tokens, intermediate_hidden}, torch::kFloat8_e4m3fn);
-        auto l2_acts_sf = slice_buffer(buffer, workspace.routed.l2_acts.sf.offset,
-            {num_ring_tokens * (intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16);
-        auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
-            {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
-        return std::make_tuple(x, x_sf, topk_idx, topk_weights,
-                               x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
-                               l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count);
-    };
-    return std::make_tuple(workspace.num_aligned_bytes, std::function(slice_input_buffers));
+    auto scale = at::exp2(scale_bytes.reshape({n, num_blocks}).to(at::kFloat) - 127.0);
+    auto scale_expanded = scale.unsqueeze(-1).expand({n, num_blocks, kMXBlock}).reshape({n, k});
+
+    at::Tensor values;
+    if (IsPackedFP4(weight.scalar_type())) {
+        static constexpr std::array<float, 16> kFP4Table{
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+        auto table = at::from_blob(const_cast<float*>(kFP4Table.data()), {16},
+                                   at::TensorOptions().dtype(at::kFloat))
+                         .clone()
+                         .to(weight.device());
+        auto bytes = weight.view(at::kByte);
+        auto packed = bytes.to(at::kInt);
+        auto low = at::bitwise_and(packed, 15).reshape({-1}).to(at::kLong);
+        auto high = (packed / 16).reshape({-1}).to(at::kLong);
+        values = at::stack({table.index_select(0, low), table.index_select(0, high)}, -1).reshape({n, k});
+    } else {
+        values = weight.to(at::kFloat);
+    }
+    return (values * scale_expanded).to(output_dtype).contiguous();
 }
 
-static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
-                                           uint32_t num_k, uint32_t num_experts_per_rank = 0) {
-    const auto& [weights, weights_sf] = weights_tuple;
-    const bool is_shared = num_experts_per_rank == 0;
-    DJ_HOST_ASSERT(weights.scalar_type() == (is_shared ? torch::kFloat8_e4m3fn : torch::kInt8) and weights.is_contiguous());
-    DJ_HOST_ASSERT(weights_sf.scalar_type() == torch::kInt16 and weights_sf.is_contiguous());
-    DJ_HOST_ASSERT(weights.device().type() == c10::DeviceType::PrivateUse1 and
-                   weights_sf.device().type() == c10::DeviceType::PrivateUse1);
-    // Shared weights omit the expert dimension and store unpacked FP8 data
-    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (is_shared ? 1 : 2)};
-    const int64_t sf_shape[]{num_experts_per_rank, num_n_blocks, num_k / MX_SF_DIVISOR, layout::BLOCK_N};
-    DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(weight_shape + is_shared, 4 - is_shared));
-    DJ_HOST_ASSERT(weights_sf.sizes() == torch::IntArrayRef(sf_shape + is_shared, 4 - is_shared));
-    return {static_cast<const uint8_t*>(weights.data_ptr()), static_cast<const int16_t*>(weights_sf.data_ptr())};
+at::Tensor DequantInput(const at::Tensor& x, const at::Tensor& scale_bytes, int64_t hidden) {
+    const int64_t tokens = x.size(0);
+    auto values = x.to(at::kFloat);
+    auto scale = at::exp2(scale_bytes.reshape({tokens, hidden / kMXBlock}).to(at::kFloat) - 127.0);
+    auto scale_expanded = scale.unsqueeze(-1).expand({tokens, hidden / kMXBlock, kMXBlock}).reshape({tokens, hidden});
+    return (values * scale_expanded).to(at::kBFloat16).contiguous();
 }
 
-static void fp8_fp4_mega_moe(
-    const torch::Tensor& y,
+}  // namespace
+
+static torch::Tensor mega_moe_tp_compute(
+    const torch::Tensor& x,
+    const torch::Tensor& x_sf,
+    const torch::Tensor& topk_idx,
+    const torch::Tensor& topk_weights,
     const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
     const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
-    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l1_weights_tuple_opt,
-    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l2_weights_tuple_opt,
-    const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
-    SymmBuffer& handle,
-    const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
-    const int& num_max_tokens_per_rank,
-    const int& num_experts, const int& num_topk,
-    const int& hidden, const int& intermediate_hidden, const int& num_shared_experts,
-    const std::tuple<int, int, int>& recipe,
-    const std::string& activation,
-    const std::optional<float>& activation_clamp_opt,
-    const bool& fast_math,
-    const std::optional<torch::Tensor>& rms_weight,
-    const std::optional<float>& rms_eps,
-    const std::optional<bool>& low_latency
-) {
-    // Config checks
-    const auto [rm, rn, rk] = recipe;
-    DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
-    DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
-    DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
-    DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
-    const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
-    // Use the registered layout dimensions, then validate tensors against them
-    const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                                              hidden, intermediate_hidden, num_shared_experts).config);
-    const auto& sym_buffer = handle.buffer;
-    DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
-    DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
-                   shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
-    const auto num_tokens = static_cast<uint32_t>(y.size(0));
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
+    const std::optional<double>& activation_clamp_opt) {
+    DJ_HOST_ASSERT(x.dim() == 2 and x.scalar_type() == at::kFloat8_e4m3fn and x.is_contiguous(),
+                   "x must be contiguous FP8 E4M3 [T, H]");
+    const auto device = x.device();
+    DJ_HOST_ASSERT(device.type() == c10::DeviceType::PrivateUse1, "x must be on an NPU device");
+    const int64_t num_tokens = x.size(0);
+    const int64_t hidden = x.size(1);
+    DJ_HOST_ASSERT(num_tokens > 0 and hidden > 0 and hidden % kMXBlock == 0, "invalid x shape");
 
-    // Registered allocations must remain valid until completion
-    DJ_HOST_ASSERT(rank_idx >= 0 and rank_idx < num_ranks);
-    DJ_HOST_ASSERT(sym_buffer.dim() == 1 and sym_buffer.scalar_type() == torch::kInt8 and sym_buffer.is_contiguous());
-    DJ_HOST_ASSERT(sym_buffer.nbytes() >= workspace.num_aligned_bytes);
-    DJ_HOST_ASSERT(sym_buffer.device() == y.device());
-    DJ_HOST_ASSERT(sym_buffer_ptrs == handle.buffer_ptrs and
-                   sym_buffer_ptrs[rank_idx] == reinterpret_cast<int64_t>(sym_buffer.data_ptr()));
-    DJ_HOST_ASSERT((y.scalar_type() == torch::kBFloat16 or y.scalar_type() == torch::kFloat32) and y.is_contiguous());
-    DJ_HOST_ASSERT(y.device().type() == c10::DeviceType::PrivateUse1);
+    DJ_HOST_ASSERT(topk_idx.device() == device and topk_idx.scalar_type() == at::kLong and
+                       topk_idx.is_contiguous() and topk_idx.dim() == 2 and topk_idx.size(0) == num_tokens,
+                   "topk_idx must be contiguous int64 [T, K] on the same NPU");
+    DJ_HOST_ASSERT(topk_weights.device() == device and topk_weights.scalar_type() == at::kFloat and
+                       topk_weights.is_contiguous() and topk_weights.sizes() == topk_idx.sizes(),
+                   "topk_weights must be contiguous FP32 [T, K] on the same NPU");
+    const int64_t num_topk = topk_idx.size(1);
+    DJ_HOST_ASSERT(num_topk > 0, "topk_idx must be nonempty");
 
-    if (rms_weight.has_value()) {
-        DJ_HOST_ASSERT(rms_weight->dim() == 1 and rms_weight->size(0) == hidden);
-        DJ_HOST_ASSERT(rms_weight->scalar_type() == y.scalar_type() and rms_weight->is_contiguous());
-        DJ_HOST_ASSERT(rms_weight->device() == y.device());
-        DJ_HOST_ASSERT(rms_eps.has_value() and std::isfinite(rms_eps.value()) and rms_eps.value() > 0);
+    const auto l1 = CheckWeight(l1_weights_tuple, device, "l1_weights");
+    const auto l2 = CheckWeight(l2_weights_tuple, device, "l2_weights");
+    DJ_HOST_ASSERT(l1.experts > 0 and l1.experts == l2.experts, "l1/l2 expert counts must match");
+    DJ_HOST_ASSERT(l1.k == hidden, "l1 weight K must equal hidden");
+    DJ_HOST_ASSERT(l1.n % 2 == 0 and l2.n == hidden and l2.k * 2 == l1.n,
+                   "l2 weight must be [E, H, intermediate_local] matching l1 [E, 2*intermediate_local, H]");
+    const int64_t intermediate = l1.n / 2;
+    DJ_HOST_ASSERT(intermediate > 0 and intermediate % kMXBlock == 0, "intermediate_local must be divisible by 32");
+
+    const auto [l1_weight, l1_scale_in] = l1_weights_tuple;
+    const auto [l2_weight, l2_scale_in] = l2_weights_tuple;
+    auto x_scale = NormalizeScale(x_sf, {num_tokens}, hidden, device, "x_sf");
+    auto l1_scale = NormalizeScale(l1_scale_in, {l1.experts, l1.n}, l1.k, device, "l1_weights");
+    auto l2_scale = NormalizeScale(l2_scale_in, {l2.experts, l2.n}, l2.k, device, "l2_weights");
+
+    auto ids_cpu = topk_idx.to(at::kCPU).contiguous();
+    auto weights_cpu = topk_weights.to(at::kCPU).contiguous();
+    const auto* ids = ids_cpu.data_ptr<int64_t>();
+    const auto* weights = weights_cpu.data_ptr<float>();
+    const int64_t num_routes = num_tokens * num_topk;
+    for (int64_t i = 0; i < num_routes; ++i) {
+        DJ_HOST_ASSERT(ids[i] == -1 or (ids[i] >= 0 and ids[i] < l1.experts),
+                       "topk_idx values must be -1 or in [0, num_experts)");
     }
 
-    // Check stats counter
-    const uint32_t num_experts_per_rank = num_experts / num_ranks;
-    if (cumulative_local_expert_recv_stats.has_value()) {
-        DJ_HOST_ASSERT(cumulative_local_expert_recv_stats->scalar_type() == torch::kInt32);
-        DJ_HOST_ASSERT(cumulative_local_expert_recv_stats->numel() == num_experts_per_rank);
-        DJ_HOST_ASSERT(cumulative_local_expert_recv_stats->is_contiguous());
-        DJ_HOST_ASSERT(cumulative_local_expert_recv_stats->device() == y.device());
-    }
+    auto x_bf16 = DequantInput(x, x_scale, hidden);
+    auto output = at::zeros({num_tokens, hidden}, x.options().dtype(at::kFloat));
+    const auto index_options = at::TensorOptions().dtype(at::kLong).device(at::kCPU);
+    const auto weight_options = at::TensorOptions().dtype(at::kFloat).device(at::kCPU);
 
-    // Check transformed weights and scales
-    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank);
-    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank);
-    layout::LinearWeights shared_l1{}, shared_l2{};
-    if (num_shared_experts > 0) {
-        shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
-                                  workspace.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), hidden);
-        shared_l2 = check_weights(shared_l2_weights_tuple_opt.value(),
-                                  hidden / layout::BLOCK_N, workspace.config.shared_intermediate_hidden);
+    for (int64_t expert = 0; expert < l1.experts; ++expert) {
+        std::vector<int64_t> rows;
+        std::vector<float> route_weights;
+        rows.reserve(num_routes);
+        route_weights.reserve(num_routes);
+        for (int64_t token = 0; token < num_tokens; ++token) {
+            for (int64_t slot = 0; slot < num_topk; ++slot) {
+                const int64_t route = token * num_topk + slot;
+                if (ids[route] == expert) {
+                    rows.push_back(token);
+                    route_weights.push_back(weights[route]);
+                }
+            }
+        }
+        if (rows.empty()) {
+            continue;
+        }
+
+        auto row_index = at::from_blob(rows.data(), {static_cast<int64_t>(rows.size())}, index_options)
+                             .to(device, /*non_blocking=*/false);
+        auto route_weight = at::from_blob(route_weights.data(), {static_cast<int64_t>(route_weights.size())},
+                                          weight_options)
+                                .to(device, /*non_blocking=*/false);
+
+        auto x_rows = x_bf16.index_select(0, row_index);
+        auto w1 = DequantWeight(l1_weight[expert], l1_scale[expert], at::kBFloat16);
+        auto hidden_state = at::matmul(x_rows, w1.transpose(0, 1));
+        auto gate = hidden_state.narrow(1, 0, intermediate);
+        auto up = hidden_state.narrow(1, intermediate, intermediate);
+        if (activation_clamp_opt.has_value()) {
+            DJ_HOST_ASSERT(std::isfinite(*activation_clamp_opt) and *activation_clamp_opt >= 0.0,
+                           "activation_clamp must be finite and non-negative");
+            const auto clamp = static_cast<float>(*activation_clamp_opt);
+            gate = at::clamp_max(gate, clamp);
+            up = at::clamp(up, -clamp, clamp);
+        }
+        auto activated = at::silu(gate) * up;
+        auto w2 = DequantWeight(l2_weight[expert], l2_scale[expert], at::kBFloat16);
+        auto contribution = at::matmul(activated, w2.transpose(0, 1)).to(at::kFloat);
+        contribution.mul_(route_weight.unsqueeze(1));
+        output.index_add_(0, row_index, contribution);
     }
-    // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
-    const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
-    DJ_HOST_ASSERT(activation_clamp >= 0);
-    launch_mega_moe({
-        .workspace = workspace,
-        .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>()},
-        .y = y,
-        .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats.has_value() ?
-            cumulative_local_expert_recv_stats->data_ptr<int32_t>() : nullptr,
-        .weights = {l1, l2, shared_l1, shared_l2},
-        .num_tokens = num_tokens,
-        .activation_clamp = static_cast<float>(c10::BFloat16(activation_clamp)),
-        .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
-        .rms_eps = rms_eps.value_or(0.0f),
-        .low_latency = low_latency,
-    });
+    return output.to(at::kBFloat16);
 }
 
 static void register_apis(py::module_& m) {
-    m.attr("_mega_moe_block_n") = layout::BLOCK_N;
-    py::class_<SymmBuffer>(m, "SymmBuffer")
-        .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
-             py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
-        .def_readonly("buffer", &SymmBuffer::buffer)
-        .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
-    m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
-          py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
-          py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0);
-    m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
-          py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
-          py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
-          py::arg("cumulative_local_expert_recv_stats"), py::arg("sym_buffer"),
-          py::arg("sym_buffer_ptrs"), py::arg("rank_idx"), py::arg("num_max_tokens_per_rank"),
-          py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
-          py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
-          py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
+    m.def("_mega_moe_tp_compute", &mega_moe_tp_compute,
+          py::arg("x"), py::arg("x_sf"), py::arg("topk_idx"), py::arg("topk_weights"),
+          py::arg("l1_weights"), py::arg("l2_weights"), py::arg("activation_clamp") = py::none());
 }
 
-} // namespace deep_gemm::mega_moe
+}  // namespace deep_gemm::mega_moe
