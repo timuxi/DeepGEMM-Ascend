@@ -35,10 +35,10 @@ def mega_moe_tp(
       x_sf: E8M0 scale bytes [T, H/32] uint8, or packed int16 [T, H/64] / int32 [T, H/128].
       topk_idx: int64 [T, K], -1 ignores the route, otherwise [0, E).
       topk_weights: FP32 [T, K].
-      l1_weights/l2_weights: raw ND local TP weight shards (see compute docstring).
-        l1 weight [E, 2*I_local, H/2] packed FP4 or [E, 2*I_local, H] FP8;
-        l2 weight [E, H, I_local/2] packed FP4 or [E, H, I_local] FP8;
-        scales are E8M0 bytes of shape [E, N, K/32].
+      l1_weights/l2_weights: raw ND local TP weight shards (packed FP4 E2M1).
+        l1 weight [E, 2*I_local, H/2] int8/uint8, l2 weight [E, H, I_local/2] int8/uint8;
+        scales are E8M0 bytes of shape [E, N, K/32] (uint8 or packed int16/int32).
+    Internal compute is an Ascend C device kernel (deep_gemm/include/deep_gemm/mega_moe_tp.hpp).
     Returns BF16 [T / TP, H] after token-dimension SUM reduce-scatter.
     """
     partial_y = _compute(

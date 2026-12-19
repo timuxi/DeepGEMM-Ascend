@@ -16,10 +16,12 @@ DeepGEMM-Ascend/
 ├── README.md                      # 上游 DeepGEMM-Ascend 说明（含 TP 章节）
 ├── setup.py / build.sh            # Host 扩展构建入口
 ├── csrc/
-│   ├── apis/mega_moe.hpp          # TP 纯计算 Host 实现与 pybind 注册
+│   ├── apis/mega_moe.hpp          # TP 纯计算 Host 入口与参数校验
+│   ├── jit_kernels/mega_moe_tp.hpp # Ascend C kernel JIT 启动器
 │   └── ...                        # 其余 DeepGEMM-Ascend Host 扩展
 ├── deep_gemm/
 │   ├── __init__.py                # 仅导出 mega_moe_tp
+│   ├── include/deep_gemm/mega_moe_tp.hpp  # TP Ascend C device kernel
 │   ├── _C.cpython-311-aarch64-linux-gnu.so  # 已编译 Host 扩展
 │   ├── mega/
 │   │   ├── __init__.py            # 导出 mega_moe_tp
@@ -68,9 +70,9 @@ y = deep_gemm.mega_moe_tp(
 ### 1. 纯计算模块
 
 - 文件：`deep_gemm/mega/compute.py`
-- 底层：`csrc/apis/mega_moe.hpp` 中的 `_C._mega_moe_tp_compute`
-- 行为：按路由在本地完成 GMM1 + SwiGLU + GMM2 + top-k 加权累加，不做任何跨卡通信，返回 partial `[T, H]` BF16。
-- 当前实现为功能可运行的简化版本：将 FP4/FP8 权重和 FP8 输入反量化到 BF16 后在 NPU 上做矩阵计算。
+- 底层：`csrc/apis/mega_moe.hpp` 校验参数后，经 `csrc/jit_kernels/mega_moe_tp.hpp` 通过 DeepJIT 启动 `deep_gemm/include/deep_gemm/mega_moe_tp.hpp` 中的 Ascend C kernel
+- Device kernel：`__global__ __mix__(1, 2) mega_moe_tp_kernel`，每个 AIV 通过 `__simt_vf__` 执行 token 级本地 MoE 计算（FP8 E4M3 输入解码、E8M0 scale、FP4 E2M1 权重解码、GMM1 + SwiGLU + GMM2 + top-k 加权累加），不做任何跨卡通信，返回 partial `[T, H]` BF16。
+- kernel 仅支持本地 TP 路由所需的纯计算：无 EP dispatch/combine、无 shared expert、无 RMSNorm、无低时延分支。
 
 ### 2. Reduce-scatter 模块
 
@@ -88,8 +90,8 @@ y = deep_gemm.mega_moe_tp(
 
 | 权重 | weight 布局 | scale 布局 |
 | --- | --- | --- |
-| `l1_weights` | packed FP4 `[E, 2*I_local, H/2]` int8/uint8，或 FP8 `[E, 2*I_local, H]` | E8M0 `[E, 2*I_local, H/32]` uint8，或打包 int16 `[E, 2*I_local, H/64]` / int32 `[E, 2*I_local, H/128]` |
-| `l2_weights` | packed FP4 `[E, H, I_local/2]` int8/uint8，或 FP8 `[E, H, I_local]` | E8M0 `[E, H, I_local/32]` uint8，或打包 int16/int32 |
+| `l1_weights` | packed FP4 E2M1 `[E, 2*I_local, H/2]` int8/uint8 | E8M0 `[E, 2*I_local, H/32]` uint8，或打包 int16 `[E, 2*I_local, H/64]` / int32 `[E, 2*I_local, H/128]` |
+| `l2_weights` | packed FP4 E2M1 `[E, H, I_local/2]` int8/uint8 | E8M0 `[E, H, I_local/32]` uint8，或打包 int16/int32 |
 
 说明：`l1_weights` 原始 GMM1 权重沿输出维前一半为 Gate，后一半为 Up；scale 以 E8M0 字节存储，每 32 个 K 元素一个 scale。
 
@@ -130,6 +132,7 @@ python setup.py bdist_wheel
 ```bash
 cd /home/xcy/mega_moe_tp/DeepGEMM-Ascend
 source /home/dy/megamoe_env.sh
+export CPLUS_INCLUDE_PATH=/opt/megamoe64/cxx-patch   # bisheng 运行时编译 kernel 需要
 export PYTHONPATH=/home/xcy/mega_moe_tp/DeepGEMM-Ascend         # 源码目录已带编译好的 _C.so
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 export HCCL_SOCKET_IFNAME=enp35s0f2
@@ -148,5 +151,6 @@ TP mega_moe OK: world=2 y=(4, 256)
 
 ## 说明与限制
 
-- 当前纯计算实现为 TP 接口改造后的简化功能实现，不与原 W4A8 融合 kernel 做数值等价，不保证精度。
-- 正确性验证仅覆盖接口形状、有限值和 HCCL reduce-scatter 运行；如需精度对齐，需要将纯计算模块替换为真正的 TP 量化融合 kernel。
+- 当前纯计算是独立 Ascend C device kernel，采用 SIMT VF 逐 token 计算；与上游 Cube 融合 kernel 的数值路径不同，不保证逐位精度一致。
+- 已用确定性小输入核对过 FP8/FP4/E8M0 解码、GMM1/SwiGLU/GMM2 计算正确性，并跑通 2 卡 TP reduce-scatter。
+- 支持的外形：`H % 32 == 0`、`I_local % 32 == 0`、`H <= 8192`、`I_local <= 4096`，FP4 E2M1 路由权重。

@@ -163,7 +163,7 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 
 MegaMoE 的 TP 版本对外只暴露一个接口 `deep_gemm.mega_moe_tp`，内部由两个模块组成：
 
-- `deep_gemm/mega/compute.py`：本地纯计算模块，使用本 rank 的中间维权重切片完成 GMM1 + SwiGLU + GMM2 + top-k 加权累加，不产生任何跨卡通信；
+- `deep_gemm/mega/compute.py`：本地纯计算模块，调用 `deep_gemm/include/deep_gemm/mega_moe_tp.hpp` 的 Ascend C device kernel，使用本 rank 的中间维权重切片完成 GMM1 + SwiGLU + GMM2 + top-k 加权累加，不产生任何跨卡通信；
 - `deep_gemm/mega/reduce_scatter.py`：归约分片模块，对 partial 输出沿 token 维做 TP 组内 `SUM` reduce-scatter。
 
 ```python
