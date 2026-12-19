@@ -16,12 +16,13 @@ DeepGEMM-Ascend/
 ├── README.md                      # 上游 DeepGEMM-Ascend 说明（含 TP 章节）
 ├── setup.py / build.sh            # Host 扩展构建入口
 ├── csrc/
-│   ├── apis/mega_moe.hpp          # TP 纯计算 Host 入口与参数校验
-│   ├── jit_kernels/mega_moe_tp.hpp # Ascend C kernel JIT 启动器
+│   ├── apis/mega_moe.hpp          # TP 纯计算 Host 入口、workspace 准备与参数校验
+│   ├── jit_kernels/mega_moe_tp.hpp # 原 mega_moe_impl 的 DeepJIT 启动器
 │   └── ...                        # 其余 DeepGEMM-Ascend Host 扩展
 ├── deep_gemm/
 │   ├── __init__.py                # 仅导出 mega_moe_tp
-│   ├── include/deep_gemm/mega_moe_tp.hpp  # TP Ascend C device kernel
+│   ├── include/deep_gemm/mega_moe.hpp      # 原 MegaMoE Cube/Vector 融合 kernel（裁剪为本地 TP）
+│   ├── include/deep_gemm/{comm,layout,scheduler,simd}/mega_moe.hpp
 │   ├── _C.cpython-311-aarch64-linux-gnu.so  # 已编译 Host 扩展
 │   ├── mega/
 │   │   ├── __init__.py            # 导出 mega_moe_tp
@@ -70,9 +71,15 @@ y = deep_gemm.mega_moe_tp(
 ### 1. 纯计算模块
 
 - 文件：`deep_gemm/mega/compute.py`
-- 底层：`csrc/apis/mega_moe.hpp` 校验参数后，经 `csrc/jit_kernels/mega_moe_tp.hpp` 通过 DeepJIT 启动 `deep_gemm/include/deep_gemm/mega_moe_tp.hpp` 中的 Ascend C kernel
-- Device kernel：`__global__ __mix__(1, 2) mega_moe_tp_kernel`，每个 AIV 通过 `__simt_vf__` 执行 token 级本地 MoE 计算（FP8 E4M3 输入解码、E8M0 scale、FP4 E2M1 权重解码、GMM1 + SwiGLU + GMM2 + top-k 加权累加），不做任何跨卡通信，返回 partial `[T, H]` BF16。
-- kernel 仅支持本地 TP 路由所需的纯计算：无 EP dispatch/combine、无 shared expert、无 RMSNorm、无低时延分支。
+- 底层：`csrc/apis/mega_moe.hpp` 准备本地 workspace/输入，经 `csrc/jit_kernels/mega_moe_tp.hpp` 通过 DeepJIT 启动 `deep_gemm/include/deep_gemm/mega_moe.hpp` 的原 MegaMoE 融合 kernel。
+- Device kernel：保留原 MegaMoE 的 Ascend C Cube + Vector 管线：
+  - AIV1 本地 dispatch：把 token 按路由搬到每个专家的 M-block，写入 `routed.l1_acts`；
+  - AIV0：读取 FP4 权重，`vf_cast_fp4_to_fp8_scaled` 转为 FP8 NZ 并送到 AIC L1；
+  - AIC：执行 Linear1 / Linear2 两次 MXFP8 Cube GEMM；
+  - AIV1 epilogue：`vf_swiglu_quant` 完成 SwiGLU、route weight 乘权与 FP8 量化；
+  - AIV1 本地 combine：将 Linear2 BF16 输出按 top-k slot 写回本地 `combine_input`，最终 `vf_combine_reduce` 求和输出 partial `[T, H]`。
+- 原 kernel 以本地单 rank 方式实例化（无 peer 通信），仅保留本地路由/计算/汇合；EP dispatch/combine、对称缓冲区、URMA/HCCL 后端、shared expert、RMSNorm、low-latency、累计统计等均已删除。
+- Python 侧仍按原 MegaMoE 的权重变换方式（interleave gate/up + reshape + NZ transform + scale bias）准备本地 TP 权重。
 
 ### 2. Reduce-scatter 模块
 
@@ -101,6 +108,14 @@ y = deep_gemm.mega_moe_tp(
 - 删除 Host/JIT/通信辅助：`csrc/jit_kernels/mega_moe.hpp`、`csrc/backends/hccl.hpp`、`csrc/backends/urma.hpp`
 - 删除旧 Python 接口与参数：`SymmBuffer`、`get_symm_buffer_size_for_mega_moe`、`fp8_fp4_mega_moe`、`transform_weights_for_mega_moe` 以及 shared expert、RMSNorm、low latency、timer、cumulative stats、recipe/activation/fast_math 等
 - 旧测试 `tests/test_mega_moe.py` 替换为 `tests/test_mega_moe_tp.py`
+
+## 约束
+
+- `H % 512 == 0`
+- `I_local >= 512` 且 `I_local % 256 == 0`
+- `E <= 512`，`1 <= K <= 32`
+- 权重为 FP4 E2M1 打包格式，scale 为 E8M0；外部传入原始 ND 布局，内部自动做 MegaMoE 权重变换
+- 输入 `x` 为 FP8 E4M3 `[T, H]`，`topk_idx` int64 `[T, K]`，`topk_weights` FP32 `[T, K]`
 
 ## 编译
 
@@ -151,6 +166,6 @@ TP mega_moe OK: world=2 y=(4, 256)
 
 ## 说明与限制
 
-- 当前纯计算是独立 Ascend C device kernel，采用 SIMT VF 逐 token 计算；与上游 Cube 融合 kernel 的数值路径不同，不保证逐位精度一致。
-- 已用确定性小输入核对过 FP8/FP4/E8M0 解码、GMM1/SwiGLU/GMM2 计算正确性，并跑通 2 卡 TP reduce-scatter。
-- 支持的外形：`H % 32 == 0`、`I_local % 32 == 0`、`H <= 8192`、`I_local <= 4096`，FP4 E2M1 路由权重。
+- 当前纯计算直接复用原 MegaMoE 的 Ascend C Cube + Vector 融合管线，并裁剪为本地 TP 单 rank 模式；结果与上游融合 kernel 数值路径一致（非独立重写算子）。
+- 已用确定性小输入校验：`H=512, I_local=512, E=1, K=1` 时输出 `268435456.0`（TP=2 reduce-scatter 后），并跑通 2 卡随机输入 TP reduce-scatter 测试。
+- 说明：当前 `feat/mega_moe_tp` 分支已删除原 EP 多卡通信能力，只做本地 TP 计算 + 外部 HCCL reduce-scatter。

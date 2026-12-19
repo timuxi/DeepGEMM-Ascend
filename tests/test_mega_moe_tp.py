@@ -21,7 +21,7 @@ def main():
     rank, world = dist.get_rank(group), dist.get_world_size(group)
 
     torch.manual_seed(0)
-    num_tokens, hidden, intermediate_global, num_experts, topk = 8, 256, 256, 4, 2
+    num_tokens, hidden, intermediate_global, num_experts, topk = 8, 512, 1024, 4, 2
     intermediate_local = intermediate_global // world
     device = torch.device("npu", local_rank)
 
